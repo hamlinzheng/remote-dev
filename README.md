@@ -140,10 +140,10 @@ remote-dev open -H nex        # /resume lists the aws session too
 
 ### Voice input
 
-Claude's `/voice` records on the server, which has no microphone. `open --voice` forwards the local PulseAudio socket to a socket of that session under `~/.local/share/remote-dev/voice/` (owner-only), and remote Claude records through it with SoX. The forward is removed when the session ends.
+Claude's `/voice` records on the server, which has no microphone. `open --voice` forwards the local PulseAudio socket to a socket of that session under `~/.local/share/remote-dev/voice/` (owner-only), and remote Claude records through it. If the server runs its own PulseAudio, a `module-tunnel-source-new` source `remote_dev_<session>` keeps one connection to the microphone for that Claude only, so recording starts after about 0.5 s instead of a full handshake per recording (about 2 s on atc); otherwise Claude connects directly with SoX. The tunnel and forward are removed when the session ends.
 
-- **Privacy:** the microphone is only used while recording, but while the session runs any process of that remote user can record it; use `--voice` only on trusted servers.
-- **Latency:** connecting the recorder takes a few round trips (about 0.8 s at 155 ms), so pause briefly after pressing the key before speaking. Set the dictation language in `/config`.
+- **Privacy:** audio is sent only while recording, and the local microphone closes about 10 s afterwards; but while the session runs any process of that remote user can record it, so use `--voice` only on trusted servers.
+- **Latency:** pause briefly after pressing the key before speaking (about 0.5 s with a tunnel, 0.8 s direct at 155 ms). Set the dictation language in `/config`.
 
 Limitations: all servers control the same Chrome pages. A machine can be connected only once: reaching the same server under two names or two users fails because its loopback ports `7676`/`7677` are already forwarded.
 

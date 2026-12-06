@@ -1069,13 +1069,13 @@ class CliTests(unittest.TestCase):
         for command in ['start', 'install']:
             self.assertEqual(app.parser().parse_args([command, '-H', 'h', '--name', 'n']).name, 'n')
 
-    def bootstrap(self, browser=False, path=None, target=None, voice=None):
+    def bootstrap(self, browser=False, path=None, target=None, voice=None, runtime=None):
         executable = self.home / '.local/bin/claude'
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.write_text('#!' + sys.executable + '\nimport pathlib,os,json\n'
             'pathlib.Path(os.environ["HOME"],"launched.json").write_text('
             'json.dumps({"cwd":str(pathlib.Path.cwd()),"path":os.environ.get("PATH"),'
-            '"pulse":[os.environ.get("PULSE_SERVER"),os.environ.get("PULSE_LATENCY_MSEC")]}))\n')
+            '"pulse":[os.environ.get(k) for k in ("PULSE_SERVER","PULSE_SOURCE","PULSE_LATENCY_MSEC")]}))\n')
         executable.chmod(0o755)
         config = self.home / '.claude.json'
         if not config.exists():
@@ -1088,6 +1088,7 @@ class CliTests(unittest.TestCase):
         environment = dict(os.environ, HOME=str(self.home))
         if path is not None:
             environment['PATH'] = path
+        environment['XDG_RUNTIME_DIR'] = str(runtime or self.home / 'no-runtime')
         return subprocess.run([sys.executable, '-c', app.REMOTE_BOOTSTRAP, json.dumps(payload)],
             env=environment, capture_output=True, text=True)
 
@@ -1103,10 +1104,26 @@ class CliTests(unittest.TestCase):
     def test_remote_claude_uses_the_forwarded_microphone_only_with_voice(self):
         result = self.bootstrap(path='/nonexistent', voice='/r/voice/s.sock')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'], ['unix:/r/voice/s.sock', '50'])
+        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'],
+                         ['unix:/r/voice/s.sock', None, '50'], 'no local sound server: connect directly')
         self.assertIn('sudo apt install sox libsox-fmt-pulse', result.stderr, 'missing SoX only warns')
         self.assertEqual(self.bootstrap().returncode, 0)
-        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'], [None, None])
+        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'], [None, None, None])
+
+    def test_remote_sound_server_tunnels_the_microphone_for_this_claude_only(self):
+        runtime = self.home / 'run'
+        (runtime / 'pulse').mkdir(parents=True)
+        (runtime / 'pulse/native').touch()
+        tools = self.home / 'tools'
+        tools.mkdir()
+        (tools / 'pactl').write_text('#!/bin/sh\necho "$@" >> "$HOME/pactl.log"\n')
+        (tools / 'pactl').chmod(0o755)
+        result = self.bootstrap(path=str(tools), voice='/r/voice/s.sock', runtime=runtime)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'],
+                         [None, 'remote_dev_s', '50'])
+        self.assertEqual((self.home / 'pactl.log').read_text(), 'load-module module-tunnel-source-new '
+                         'server=unix:/r/voice/s.sock source_name=remote_dev_s rate=16000 channels=1\n')
 
     def test_remote_claude_preserves_path_when_native_directory_already_present(self):
         existing = '/usr/bin:' + str(self.home / '.local/bin') + ':/bin'
@@ -1220,8 +1237,8 @@ class CliTests(unittest.TestCase):
         def channel(values, command, tty=True):
             if command == app.VOICE_DIR:
                 return ['printf', '%s', '/r/voice']
-            if command.startswith('rm '):
-                log.append(('rm', shlex.split(command)[2]))
+            if command.startswith('pactl '):
+                log.append(('cleanup', command))
                 return ['true']
             log.append(('launch', json.loads(shlex.split(command)[3])['voice']))
             return ['/bin/sh', '-c', 'exit 0']
@@ -1238,7 +1255,11 @@ class CliTests(unittest.TestCase):
             remote = log[0][2].split(':')[0]
             self.assertRegex(remote, r'^/r/voice/[0-9a-f-]{36}\.sock$')
             spec = remote + ':' + str(runtime / 'pulse/native')
-            self.assertEqual(log, [('forward', '-R', spec), ('launch', remote), ('cancel', '-R', spec), ('rm', remote)])
+            self.assertEqual(log[:2], [('forward', '-R', spec), ('launch', remote)])
+            self.assertEqual(log[2][0], 'cleanup')
+            self.assertIn("-v s=server=unix:%s 'index" % remote, log[2][1])
+            self.assertTrue(log[2][1].endswith('rm -f ' + remote))
+            self.assertEqual(log[3:], [('cancel', '-R', spec)])
             log.clear()
             self.assertEqual(self.c.open([str(self.home)]), 0)
             self.assertEqual([entry for entry in log if entry[0] != 'forward'], [('launch', None)],

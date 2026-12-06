@@ -154,8 +154,16 @@ if previous != text:
         stream.write(text)
     os.replace(stream.name, instructions)
 if settings.get('voice'):
-    os.environ['PULSE_SERVER'] = 'unix:' + settings['voice']
     os.environ['PULSE_LATENCY_MSEC'] = '50'  # the 2 s default chunks lose the end of short dictation
+    source = 'remote_dev_' + pathlib.Path(settings['voice']).stem
+    runtime = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+    # A sound server here keeps one tunnel open, so each recording skips the slow handshake.
+    if os.path.exists(runtime + '/pulse/native') and shutil.which('pactl') and subprocess.run(
+            ['pactl', 'load-module', 'module-tunnel-source-new', 'server=unix:' + settings['voice'],
+             'source_name=' + source, 'rate=16000', 'channels=1'], capture_output=True).returncode == 0:
+        os.environ['PULSE_SOURCE'] = source
+    else:
+        os.environ['PULSE_SERVER'] = 'unix:' + settings['voice']
     drivers = subprocess.run(['sox', '-h'], capture_output=True, text=True).stdout if shutil.which('rec') else ''
     if 'pulseaudio' not in drivers:
         print('Warning: voice needs SoX with PulseAudio here: sudo apt install sox libsox-fmt-pulse',
@@ -748,11 +756,13 @@ class Controller:
         return remote
 
     def close_voice(self, values, remote):
-        """Stop the forward and remove the socket file sshd leaves behind."""
+        """Unload the tunnel, remove the socket file sshd leaves behind, and stop the forward."""
+        command = ("pactl list short modules 2>/dev/null | awk -v s=%s 'index($0, s) {print $1}' | "
+                   'xargs -r -n1 pactl unload-module; rm -f %s' % (shlex.quote('server=unix:' + remote),
+                                                                    shlex.quote(remote)))
         with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(self.channel_command(values, command, tty=False), capture_output=True, timeout=30)
             self.control(values, 'cancel', '-R', remote + ':' + str(pulse_socket()))
-            subprocess.run(self.channel_command(values, shlex.join(['rm', '-f', remote]), tty=False),
-                           capture_output=True, timeout=30)
 
     def open(self, paths, client='claude', host=None, sync_transcripts=True, voice=False):
         if client != 'claude':
