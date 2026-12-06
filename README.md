@@ -33,6 +33,7 @@ DevSpace handles local files and commands. Chrome DevTools MCP runs remotely and
 | Browser CDP, with `--browser` | Remote loopback → local Chrome | `9222` |
 | OAuth callback, one connection at a time | Local browser → remote client callback | `8765` |
 | Clipboard images | Remote loopback → local clipboard socket | `7677` |
+| Microphone, `open --voice` only | Remote per-session socket → local PulseAudio | Unix socket |
 
 Image paste: `Ctrl+V` in remote Claude runs a remote `xclip` shim that reads images (never text) from the local X11 clipboard through `7677`, authenticated by a per-connection token. Copying text out needs no forward: remote Claude always uses OSC 52 over SSH, which the local terminal writes to the clipboard. In Claude's fullscreen renderer (`/tui fullscreen`) selecting text copies it; hold Shift for the terminal's native selection.
 
@@ -47,6 +48,7 @@ Image paste: `Ctrl+V` in remote Claude runs a remote `xclip` shim that reads ima
 | Terminal | OSC 52 clipboard support to copy Claude output, such as WezTerm or kitty; VTE terminals (GNOME Terminal, Terminator) ignore it | Not required |
 | Clipboard | X11 and `xclip` (`sudo apt install xclip`), only for image paste | Not required |
 | rsync | Only for sharing transcripts across servers | Only for sharing transcripts across servers |
+| Voice | PulseAudio or PipeWire with a microphone, only for `open --voice` | `sox` and `libsox-fmt-pulse`, only for `open --voice` |
 
 `--with-node` permits a private Node 24.22.2 download for Linux x64/arm64 when no compatible runtime exists. The archive is checked against official SHA256 checksums. Existing compatible Node is reused, including per-user installs (`~/.local/share/node-*`, nvm, volta, `~/.local/bin`) that a non-interactive SSH shell does not put on PATH; other prerequisites remain user-managed. No sudo or shell/account changes are required.
 
@@ -79,7 +81,7 @@ remote-dev stop
 | --- | --- |
 | `install [-H TARGET] [--name NAME]` | Prepare dependencies, services and MCP configuration; remembers the target |
 | `start [-H TARGET] [--name NAME]` | Start shared access to a server; `--browser` enables local Chrome |
-| `open [-H TARGET] [PATH ...]` | Open a Claude session; `--no-sync` skips transcript sync |
+| `open [-H TARGET] [PATH ...]` | Open a Claude session; `--no-sync` skips transcript sync, `--voice` forwards the microphone |
 | `sync [-H TARGET] [PATH ...]` | Sync a workspace's Claude transcripts with running connections and list what moved per session; `open` does this automatically |
 | `status [-H TARGET] [--json]` | Inspect access, browser and sessions of all or one connection |
 | `stop [-H TARGET \| --all]` | Close a connection with its sessions, or all of them |
@@ -135,6 +137,13 @@ remote-dev open -H nex        # /resume lists the aws session too
 - **Interrupted connections:** an interrupted transfer never leaves partial files or lines in the local copy and never changes the server's files; at most the last interval is missing locally until the next sync. A server whose transcripts may be newer than the local copy stays marked. The next `open` of that workspace pulls from it first if it is connected, otherwise it warns. After reconnecting, `remote-dev sync -H TARGET` (in the project directory) completes the transfer.
 - **Taking turns:** continue one session on one server at a time. If a transcript was extended on two servers, the local copy keeps its version. The server's version is saved under `~/.local/share/remote-dev/sessions/<workspace>/conflicts/<key>/` and is not overwritten on that server. Delete it to let the local version win, or copy it over `main/` to keep it instead.
 - **Other files:** auto-memory and similar files take the newer version. Deletions are not propagated.
+
+### Voice input
+
+Claude's `/voice` records on the server, which has no microphone. `open --voice` forwards the local PulseAudio socket to a socket of that session under `~/.local/share/remote-dev/voice/` (owner-only), and remote Claude records through it with SoX. The forward is removed when the session ends.
+
+- **Privacy:** the microphone is only used while recording, but while the session runs any process of that remote user can record it; use `--voice` only on trusted servers.
+- **Latency:** connecting the recorder takes a few round trips (about 0.8 s at 155 ms), so pause briefly after pressing the key before speaking. Set the dictation language in `/config`.
 
 Limitations: all servers control the same Chrome pages. A machine can be connected only once: reaching the same server under two names or two users fails because its loopback ports `7676`/`7677` are already forwarded.
 

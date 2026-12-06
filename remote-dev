@@ -30,6 +30,8 @@ LEGACY = 'legacy'
 OAUTH_FORWARD = ('-L', '127.0.0.1:8765:127.0.0.1:8765')
 BROWSER_FORWARD = ('-R', '127.0.0.1:9222:127.0.0.1:9222')
 MARKER = '# Managed by remote-dev.'
+# Remote: create and print the directory of per-session microphone sockets.
+VOICE_DIR = 'd="$HOME/.local/share/remote-dev/voice"; mkdir -p -m 700 "$d" && printf %s "$d"'
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from lib.common import atomic_json, background, private_dir, process_record, ssh_options, validate_host
@@ -93,7 +95,7 @@ def defer_signals():
 
 
 REMOTE_BOOTSTRAP = r"""
-import json, os, pathlib, shutil, sys, tempfile
+import json, os, pathlib, shutil, subprocess, sys, tempfile
 settings = json.loads(sys.argv[1])
 home = pathlib.Path.home()
 local_bin = str(home / '.local/bin')
@@ -151,15 +153,26 @@ if previous != text:
     with tempfile.NamedTemporaryFile('w', dir=directory, delete=False) as stream:
         stream.write(text)
     os.replace(stream.name, instructions)
+if settings.get('voice'):
+    os.environ['PULSE_SERVER'] = 'unix:' + settings['voice']
+    os.environ['PULSE_LATENCY_MSEC'] = '50'  # the 2 s default chunks lose the end of short dictation
+    drivers = subprocess.run(['sox', '-h'], capture_output=True, text=True).stdout if shutil.which('rec') else ''
+    if 'pulseaudio' not in drivers:
+        print('Warning: voice needs SoX with PulseAudio here: sudo apt install sox libsox-fmt-pulse',
+              file=sys.stderr, flush=True)
 os.chdir(directory)
 os.execv(str(claude), [str(claude)])
 """
 
 
-def remote_command(action, paths=None, browser=False, target=None, workspace=None):
+def remote_command(action, paths=None, browser=False, target=None, workspace=None, voice=None):
     payload = json.dumps({'action': action, 'paths': paths or [], 'target': target,
-                          'workspace': workspace, 'browser': browser}, sort_keys=True)
+                          'workspace': workspace, 'browser': browser, 'voice': voice}, sort_keys=True)
     return shlex.join(['python3', '-c', REMOTE_BOOTSTRAP, payload])
+
+
+def pulse_socket():
+    return Path(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()) / 'pulse/native'
 
 
 def within(path, base):
@@ -719,12 +732,34 @@ class Controller:
                     if values.get('watcher_owned'):
                         self.systemctl('stop', unit=paths.unit, check=False)
 
-    def open(self, paths, client='claude', host=None, sync_transcripts=True):
+    def forward_voice(self, values, identifier):
+        """Forward the local PulseAudio socket to this session's remote socket; return its path."""
+        local = pulse_socket()
+        if not local.is_socket():
+            raise RuntimeError('--voice needs a local PulseAudio or PipeWire server at ' + str(local))
+        result = subprocess.run(self.channel_command(values, VOICE_DIR, tty=False),
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode or not result.stdout.startswith('/'):
+            raise RuntimeError('Remote voice directory failed: ' + (result.stderr.strip() or result.stdout.strip()))
+        remote = '%s/%s.sock' % (result.stdout, identifier)
+        result = self.control(values, 'forward', '-R', remote + ':' + str(local))
+        if result.returncode:
+            raise RuntimeError('Microphone could not be forwarded: ' + result.stderr.strip())
+        return remote
+
+    def close_voice(self, values, remote):
+        """Stop the forward and remove the socket file sshd leaves behind."""
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            self.control(values, 'cancel', '-R', remote + ':' + str(pulse_socket()))
+            subprocess.run(self.channel_command(values, shlex.join(['rm', '-f', remote]), tty=False),
+                           capture_output=True, timeout=30)
+
+    def open(self, paths, client='claude', host=None, sync_transcripts=True, voice=False):
         if client != 'claude':
             raise ValueError('Codex is planned; only Claude is implemented')
         paths = canonical_paths(paths or [Path.cwd()])
         name = sessions.workspace_name(socket.gethostname(), paths)
-        identifier, child, code, sync = str(uuid.uuid4()), None, None, None
+        identifier, child, code, sync, microphone = str(uuid.uuid4()), None, None, None, None
         try:
             with self.lock():
                 values = self.resolve_active(host)
@@ -734,6 +769,8 @@ class Controller:
                     if not any(within(path, base) for base in values['scope']):
                         raise ValueError('Path is outside configured development roots: ' + path +
                                          '; edit ' + str(self.config_file) + ' while stopped, then start again')
+            if voice:
+                microphone = self.forward_voice(values, identifier)
             sync = self.sync_open(values, name) if sync_transcripts else None
             with self.lock():
                 try:  # a local-dev login usually follows open, so the callback follows the session
@@ -741,7 +778,8 @@ class Controller:
                         print('OAuth callback 8765 now forwards to %s.' % describe(values), flush=True)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     print('Warning: ' + str(error), file=sys.stderr, flush=True)
-                command = remote_command('open', paths, values['browser'], values.get('name') or values['host'], name)
+                command = remote_command('open', paths, values['browser'], values.get('name') or values['host'], name,
+                                         microphone)
                 with defer_signals() as previous_mask:
                     child = subprocess.Popen(self.channel_command(values, command),
                         preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask))
@@ -759,6 +797,8 @@ class Controller:
                 restore_terminal(clean=code == 0)
             with self.lock():
                 (self.sessions_dir / (identifier + '.json')).unlink(missing_ok=True)
+            if microphone:
+                self.close_voice(values, microphone)
             if sync:
                 sync.finish()
 
@@ -1048,6 +1088,7 @@ def parser():
     opened.add_argument('-H', '--host', help=selector)
     opened.add_argument('--client', choices=['claude'], default='claude', help='Default: claude; Codex is planned')
     opened.add_argument('--no-sync', dest='sync', action='store_false', help='Do not sync Claude transcripts')
+    opened.add_argument('--voice', action='store_true', help='Forward the local microphone for /voice in this session')
     synced = commands.add_parser('sync', help="Sync a workspace's Claude transcripts with running connections")
     synced.add_argument('paths', nargs='*', help='Local repository directories as given to open; default: cwd')
     synced.add_argument('-H', '--host', help='Running connection, resolved like open --host; default: all')
@@ -1096,7 +1137,7 @@ def main(argv=None):
         elif args.command == 'uninstall':
             controller.uninstall(args.host, args.ssh_port, args.identity_file)
         elif args.command == 'open':
-            return controller.open(args.paths, args.client, args.host, args.sync)
+            return controller.open(args.paths, args.client, args.host, args.sync, args.voice)
         elif args.command == 'sync':
             controller.sync(args.paths, args.host)
         elif args.command == 'stop':

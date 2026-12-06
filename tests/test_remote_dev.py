@@ -1069,18 +1069,19 @@ class CliTests(unittest.TestCase):
         for command in ['start', 'install']:
             self.assertEqual(app.parser().parse_args([command, '-H', 'h', '--name', 'n']).name, 'n')
 
-    def bootstrap(self, browser=False, path=None, target=None):
+    def bootstrap(self, browser=False, path=None, target=None, voice=None):
         executable = self.home / '.local/bin/claude'
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.write_text('#!' + sys.executable + '\nimport pathlib,os,json\n'
             'pathlib.Path(os.environ["HOME"],"launched.json").write_text('
-            'json.dumps({"cwd":str(pathlib.Path.cwd()),"path":os.environ.get("PATH")}))\n')
+            'json.dumps({"cwd":str(pathlib.Path.cwd()),"path":os.environ.get("PATH"),'
+            '"pulse":[os.environ.get("PULSE_SERVER"),os.environ.get("PULSE_LATENCY_MSEC")]}))\n')
         executable.chmod(0o755)
         config = self.home / '.claude.json'
         if not config.exists():
             config.write_text('{"mcpServers":{"local-dev":{"type":"http","url":"http://127.0.0.1:7676/mcp"}}}')
         paths = ['/tmp/repo space;$(touch SHOULD_NOT_EXIST)']
-        payload = {'action': 'open', 'paths': paths, 'browser': browser,
+        payload = {'action': 'open', 'paths': paths, 'browser': browser, 'voice': voice,
                    'workspace': app.sessions.workspace_name('test-local', paths)}
         if target:
             payload['target'] = target
@@ -1098,6 +1099,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(launched['path'], str(self.home / '.local/share/remote-dev/bin') + ':'
                          + str(self.home / '.local/bin') + ':/usr/bin:/bin')
         self.assertEqual(os.environ.get('PATH'), parent_path)
+
+    def test_remote_claude_uses_the_forwarded_microphone_only_with_voice(self):
+        result = self.bootstrap(path='/nonexistent', voice='/r/voice/s.sock')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'], ['unix:/r/voice/s.sock', '50'])
+        self.assertIn('sudo apt install sox libsox-fmt-pulse', result.stderr, 'missing SoX only warns')
+        self.assertEqual(self.bootstrap().returncode, 0)
+        self.assertEqual(json.loads((self.home / 'launched.json').read_text())['pulse'], [None, None])
 
     def test_remote_claude_preserves_path_when_native_directory_already_present(self):
         existing = '/usr/bin:' + str(self.home / '.local/bin') + ':/bin'
@@ -1199,6 +1208,46 @@ class CliTests(unittest.TestCase):
     def store(self):
         return app.sessions.Store(self.c.data / 'sessions', app.sessions.workspace_name(socket.gethostname(),
                                                                                        [str(self.home)]))
+
+    def test_open_voice_forwards_the_microphone_only_for_the_session(self):
+        self.connection()
+        runtime = self.home / 'run'
+        (runtime / 'pulse').mkdir(parents=True)
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(str(runtime / 'pulse/native'))
+        log = []
+        def channel(values, command, tty=True):
+            if command == app.VOICE_DIR:
+                return ['printf', '%s', '/r/voice']
+            if command.startswith('rm '):
+                log.append(('rm', shlex.split(command)[2]))
+                return ['true']
+            log.append(('launch', json.loads(shlex.split(command)[3])['voice']))
+            return ['/bin/sh', '-c', 'exit 0']
+        def control(values, action, *args):
+            log.append((action,) + args)
+            return subprocess.CompletedProcess([], 0, '', '')
+        self.assertTrue(app.parser().parse_args(['open', '--voice']).voice)
+        with patch.object(self.c, 'connection_ready', return_value=True), \
+                patch.object(self.c, 'channel_command', side_effect=channel), \
+                patch.object(self.c, 'control', side_effect=control), \
+                patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(runtime)}):
+            self.assertEqual(self.c.open([str(self.home)], voice=True), 0)
+            log = [entry for entry in log if entry[0] != 'forward' or entry[1] == '-R']  # drop the OAuth forward
+            remote = log[0][2].split(':')[0]
+            self.assertRegex(remote, r'^/r/voice/[0-9a-f-]{36}\.sock$')
+            spec = remote + ':' + str(runtime / 'pulse/native')
+            self.assertEqual(log, [('forward', '-R', spec), ('launch', remote), ('cancel', '-R', spec), ('rm', remote)])
+            log.clear()
+            self.assertEqual(self.c.open([str(self.home)]), 0)
+            self.assertEqual([entry for entry in log if entry[0] != 'forward'], [('launch', None)],
+                             'no microphone without --voice')
+            log.clear()
+            (runtime / 'pulse/native').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'needs a local PulseAudio'):
+                self.c.open([str(self.home)], voice=True)
+            self.assertEqual(log, [], 'nothing launched without a local audio server')
 
     def test_open_syncs_before_launch_and_after_exit(self):
         self.sync_patch.stop()
